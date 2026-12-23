@@ -3,6 +3,15 @@ import { Buffer } from "node:buffer";
 import { verifyUploadToken } from "@/lib/security";
 import { logger } from "@/lib/logger";
 import { verifyCsrf } from "@/lib/csrf";
+import {
+  MAX_INVOICE_PDF_BYTES,
+  MAX_JSON_BODY_BYTES,
+  MAX_MULTIPART_BODY_BYTES,
+  UPLOAD_ERROR_CODES,
+  assertContentLengthWithinLimit,
+  isUploadPayloadTooLargeError,
+  readBoundedBody,
+} from "@/lib/validations/upload";
 
 const PINATA_BASE = "https://api.pinata.cloud";
 const PINATA_JWT = process.env.PINATA_JWT ?? "";
@@ -184,8 +193,30 @@ export async function POST(req: NextRequest) {
 
     // Handle multipart file upload
     if (contentType.startsWith("multipart/form-data")) {
-      const form = await req.formData();
-      const file = form.get("file") as File | null;
+      // Reject oversize bodies before buffering or parsing multipart data.
+      assertContentLengthWithinLimit(req, MAX_MULTIPART_BODY_BYTES);
+      const rawBody = await readBoundedBody(req, MAX_MULTIPART_BODY_BYTES);
+
+      let form: FormData;
+      try {
+        form = await new Request(req.url, {
+          method: "POST",
+          headers: { "content-type": contentType },
+          body: rawBody,
+        }).formData();
+      } catch {
+        return NextResponse.json(
+          {
+            error: "Invalid multipart body",
+            code: UPLOAD_ERROR_CODES.INVALID_MULTIPART,
+            requestId,
+          },
+          { status: 400 },
+        );
+      }
+
+      const rawFile = form.get("file");
+      const file = rawFile && typeof rawFile !== "string" ? rawFile : null;
       const wallet = form.get("walletAddress")?.toString();
 
       if (!file) return NextResponse.json({ error: "file is required", requestId }, { status: 400 });
@@ -196,12 +227,21 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Rate limit exceeded", requestId }, { status: 429 });
       }
 
+      // Check the file size before reading it into memory (the request cap
+      // already bounds the multipart envelope).
+      if (file.size > MAX_INVOICE_PDF_BYTES) {
+        return NextResponse.json(
+          {
+            error: "File too large",
+            code: UPLOAD_ERROR_CODES.PAYLOAD_TOO_LARGE,
+            requestId,
+          },
+          { status: 413 },
+        );
+      }
+
       const arrayBuffer = await file.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
-
-      // Size check
-      const MAX_BYTES = 10 * 1024 * 1024; // 10MB
-      if (buffer.length > MAX_BYTES) return NextResponse.json({ error: "File too large", requestId }, { status: 400 });
 
       // Magic byte validation for PDF: %PDF-
       const magic = buffer.slice(0, 5).toString("utf8");
@@ -234,7 +274,24 @@ export async function POST(req: NextRequest) {
 
     // Handle JSON metadata upload
     if (contentType.includes("application/json")) {
-      const body = await readJsonRecord(new Response(JSON.stringify(await req.json())));
+      // Cap the JSON branch too, before reading or parsing the body.
+      assertContentLengthWithinLimit(req, MAX_JSON_BODY_BYTES);
+      const rawBody = await readBoundedBody(req, MAX_JSON_BODY_BYTES);
+
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonRecord(new Response(rawBody));
+      } catch {
+        return NextResponse.json(
+          {
+            error: "Invalid JSON body",
+            code: UPLOAD_ERROR_CODES.INVALID_JSON,
+            requestId,
+          },
+          { status: 400 },
+        );
+      }
+
       const wallet = getString(body.walletAddress);
       const metadata = body.metadata;
       const name = getString(body.name) || "metadata";
@@ -265,6 +322,22 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ error: "Unsupported content type", requestId }, { status: 415 });
   } catch (err) {
+    if (isUploadPayloadTooLargeError(err)) {
+      logger.warn("[pinata-proxy] payload too large", {
+        requestId,
+        route: "/api/upload",
+        limitBytes: err.limitBytes,
+        receivedBytes: err.receivedBytes,
+      });
+      return NextResponse.json(
+        {
+          error: "Payload too large",
+          code: err.code,
+          requestId,
+        },
+        { status: 413 },
+      );
+    }
     logger.error("[pinata-proxy] error", { requestId, route: "/api/upload", error: err });
     return NextResponse.json({ error: "Server error", requestId }, { status: 500 });
   }

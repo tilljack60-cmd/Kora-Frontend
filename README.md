@@ -344,6 +344,17 @@ NEXT_PUBLIC_ENABLE_BATCH_ACTIONS=false
 
 > **Invoice comparison:** When `NEXT_PUBLIC_ENABLE_COMPARISON=true`, marketplace cards show **Add to Compare**. Select up to **4** invoices, open the comparison table, and share the URL (`?compare=…`) to restore the selection. See `lib/featureFlags.ts` and `lib/comparison.ts`.
 
+### Upload request limits
+
+`POST /api/upload` rejects oversized bodies before parsing or buffering them. The limits are defined in [`lib/validations/upload.ts`](./lib/validations/upload.ts):
+
+| Request type | Limit | Constant |
+| --- | --- | --- |
+| Multipart PDF upload | 10 MiB file + 64 KiB multipart overhead | `MAX_MULTIPART_BODY_BYTES` |
+| JSON metadata upload | 1 MiB body | `MAX_JSON_BODY_BYTES` |
+
+Requests with a `Content-Length` above the limit get `413` with typed code `UPLOAD_PAYLOAD_TOO_LARGE` before the body is read. When `Content-Length` is absent, the route enforces the same cap while streaming and cancels the body as soon as it is crossed. Malformed JSON returns `400` (`UPLOAD_INVALID_JSON`) and malformed multipart bodies return `400` (`UPLOAD_INVALID_MULTIPART`). No environment variables are required.
+
 ---
 
 ## Core User Flows

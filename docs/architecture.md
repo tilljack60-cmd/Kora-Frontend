@@ -659,7 +659,9 @@ sequenceDiagram
 2. **IP Rate Limit Gate:** Check request count against `kora:ratelimit:ip:<hashed_ip>` in Redis. If the client made $\ge 10$ requests in the last 60 seconds, return `429 Too Many Requests` with a calculated `Retry-After` header.
 3. **Bearer Token & Session Check:** Parse Bearer token from the `Authorization` header. Verify that the token corresponds to an active, verified wallet session via `kora:session:verified:<wallet>` in Redis (mirroring `lib/verifiedSessions.ts`). If missing or expired, return `401 Unauthorized`.
 4. **Wallet Rate Limit Gate:** Extract the target wallet address from the multipart form data or JSON body. Check upload count against `kora:ratelimit:wallet:<wallet>` in Redis. If $\ge 10$ uploads occurred within the past 1 hour, return `429 Rate limit exceeded`.
-5. **Payload Validation & Antivirus:** Enforce maximum file size (10 MB), validate PDF magic bytes (`%PDF-`), and submit to VirusTotal (if `VIRUSTOTAL_API_KEY` is configured).
+5. **Early Size Gate:** Before reading the body, reject requests whose `Content-Length` exceeds the configured cap with `413 Payload too large` and typed code `UPLOAD_PAYLOAD_TOO_LARGE`. Limits live in [`lib/validations/upload.ts`](../lib/validations/upload.ts): multipart bodies are capped at 10 MiB PDF + 64 KiB multipart overhead (`MAX_MULTIPART_BODY_BYTES`), and JSON bodies at 1 MiB (`MAX_JSON_BODY_BYTES`). If `Content-Length` is absent, the body stream is read with the same hard cap and cancelled as soon as it is crossed.
+6. **Payload Validation & Antivirus:** Enforce maximum file size (10 MB), validate PDF magic bytes (`%PDF-`), and submit to VirusTotal (if `VIRUSTOTAL_API_KEY` is configured).
+7. **IPFS Pinning:** Post file/metadata to Pinata using `PINATA_JWT`. Return the generated IPFS CID (`IpfsHash`) to the caller.
 6. **IPFS Pinning:** Post file/metadata to Pinata using `PINATA_JWT`. Return the generated IPFS CID (`IpfsHash`) to the caller.
 
 ---

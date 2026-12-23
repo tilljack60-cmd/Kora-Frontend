@@ -6,7 +6,8 @@
  *  - Missing / invalid Bearer token (401)
  *  - Missing Pinata JWT env var (500)
  *  - Missing file / walletAddress fields (400)
- *  - File too large (400)
+ *  - File too large (413, typed code)
+ *  - Early content-length rejection and streaming cap when header is absent
  *  - Non-PDF magic bytes (400)
  *  - Valid PDF → Pinata forwarding → returns CID
  *  - JSON metadata upload → Pinata forwarding → returns CID
@@ -22,8 +23,23 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { File as NodeFile } from "node:buffer";
 import { NextRequest } from "next/server";
 import { CSRF_COOKIE, CSRF_HEADER } from "@/lib/csrf";
+// jsdom replaces global File with its own implementation. undici's
+// Request/Response.formData() requires the Node File class, so restore it.
+globalThis.File = NodeFile as unknown as typeof File;
+
+import {
+  MAX_INVOICE_PDF_BYTES,
+  MAX_JSON_BODY_BYTES,
+  MAX_MULTIPART_BODY_BYTES,
+  UPLOAD_ERROR_CODES,
+  UploadPayloadTooLargeError,
+  assertContentLengthWithinLimit,
+  parseContentLength,
+  readBoundedBody,
+} from "@/lib/validations/upload";
 
 // ─── Environment setup ────────────────────────────────────────────────────────
 // vitest.setup.ts already sets PINATA_JWT = "mock_jwt" and
@@ -42,27 +58,96 @@ function makePdfBuffer(sizeBytes = 100): Buffer {
   return buf;
 }
 
-/** Build a CSRF-passing POST NextRequest with multipart form data. */
-function makeMultipartRequest(
+/** Read a jsdom File into a Node Buffer (jsdom File lacks arrayBuffer). */
+function readFileBuffer(file: File): Promise<Buffer> {
+  if (typeof file.arrayBuffer === "function") {
+    return file.arrayBuffer().then((ab) => Buffer.from(ab));
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(Buffer.from(reader.result as ArrayBuffer));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+/**
+ * Build a CSRF-passing POST NextRequest with a raw multipart body.
+ * Raw bytes avoid cross-realm FormData issues under jsdom and let tests
+ * control Content-Length explicitly.
+ */
+async function makeMultipartRequest(
   file: File | null,
   wallet: string | null,
   token = MOCK_TOKEN,
-): NextRequest {
+  clientIp = "127.0.0.1",
+): Promise<NextRequest> {
+  const boundary = `----KoraTestBoundary${crypto
+    .randomUUID()
+    .replace(/-/g, "")}`;
+  const chunks: Buffer[] = [];
+  if (file) {
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${
+          file.name || "upload.pdf"
+        }"\r\nContent-Type: ${
+          file.type || "application/octet-stream"
+        }\r\n\r\n`,
+      ),
+    );
+    chunks.push(await readFileBuffer(file));
+    chunks.push(Buffer.from("\r\n"));
+  }
+  if (wallet) {
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="walletAddress"\r\n\r\n${wallet}\r\n`,
+      ),
+    );
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`));
+  const body = Buffer.concat(chunks);
   const csrfToken = crypto.randomUUID();
-  const form = new FormData();
-  if (file) form.append("file", file);
-  if (wallet) form.append("walletAddress", wallet);
 
-  // NextRequest will derive the correct multipart content-type + boundary
   return new NextRequest("http://localhost/api/upload", {
     method: "POST",
     headers: new Headers({
+      "content-type": `multipart/form-data; boundary=${boundary}`,
+      "content-length": String(body.byteLength),
       cookie: `${CSRF_COOKIE}=${csrfToken}`,
       [CSRF_HEADER]: csrfToken,
       authorization: `Bearer ${token}`,
+      "x-forwarded-for": clientIp,
     }),
-    body: form,
+    body,
   });
+}
+
+/**
+ * Wrap a request to override/remove Content-Length and count body reads.
+ * Used to prove early rejection does not touch the request stream.
+ */
+function withContentLengthControl(
+  req: NextRequest,
+  options: { contentLength?: string | null } = {},
+): { req: NextRequest; getBodyAccessCount: () => number } {
+  const headers = new Headers(req.headers);
+  if (options.contentLength === null) {
+    headers.delete("content-length");
+  } else if (options.contentLength !== undefined) {
+    headers.set("content-length", options.contentLength);
+  }
+  let bodyAccessCount = 0;
+  const wrapped = new Proxy(req, {
+    get(target, prop) {
+      if (prop === "headers") return headers;
+      if (prop === "body") bodyAccessCount += 1;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as NextRequest;
+  return { req: wrapped, getBodyAccessCount: () => bodyAccessCount };
 }
 
 /** Build a CSRF-passing POST NextRequest with JSON body. */
@@ -102,11 +187,12 @@ function makeDeleteRequest(
 function stubPinataSuccess(cid = MOCK_CID) {
   vi.stubGlobal(
     "fetch",
-    vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ IpfsHash: cid }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
+    vi.fn().mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ IpfsHash: cid }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
     ),
   );
 }
@@ -115,11 +201,12 @@ function stubPinataSuccess(cid = MOCK_CID) {
 function stubPinataError(status = 500, errorMsg = "Pinata internal error") {
   vi.stubGlobal(
     "fetch",
-    vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ error: errorMsg }), {
-        status,
-        headers: { "content-type": "application/json" },
-      }),
+    vi.fn().mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ error: errorMsg }), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
     ),
   );
 }
@@ -213,7 +300,7 @@ describe("POST /api/upload", () => {
     const { POST } = await import("../route");
     const pdfBuf = makePdfBuffer();
     const file = new File([pdfBuf], "invoice.pdf", { type: "application/pdf" });
-    const res = await POST(makeMultipartRequest(file, MOCK_WALLET));
+    const res = await POST(await makeMultipartRequest(file, MOCK_WALLET));
     expect(res.status).toBe(500);
     const body = await res.json();
     expect(body.error).toMatch(/pinata jwt/i);
@@ -226,7 +313,7 @@ describe("POST /api/upload", () => {
   it("returns 400 when file field is missing", async () => {
     stubPinataSuccess();
     const { POST } = await import("../route");
-    const res = await POST(makeMultipartRequest(null, MOCK_WALLET));
+    const res = await POST(await makeMultipartRequest(null, MOCK_WALLET));
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.error).toMatch(/file/i);
@@ -237,22 +324,167 @@ describe("POST /api/upload", () => {
     const { POST } = await import("../route");
     const pdfBuf = makePdfBuffer();
     const file = new File([pdfBuf], "invoice.pdf", { type: "application/pdf" });
-    const res = await POST(makeMultipartRequest(file, null));
+    const res = await POST(await makeMultipartRequest(file, null));
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.error).toMatch(/walletAddress/i);
   });
 
-  it("returns 400 when file exceeds 10 MB limit", async () => {
+  it("returns 413 with typed code when file exceeds 10 MB limit", async () => {
     stubPinataSuccess();
     const { POST } = await import("../route");
     // 11 MB, starts with %PDF- so magic bytes pass
     const largeBuf = makePdfBuffer(11 * 1024 * 1024);
     const file = new File([largeBuf], "huge.pdf", { type: "application/pdf" });
-    const res = await POST(makeMultipartRequest(file, MOCK_WALLET));
+    const res = await POST(await makeMultipartRequest(file, MOCK_WALLET));
+    expect(res.status).toBe(413);
+    const body = await res.json();
+    expect(body.error).toMatch(/too large|payload/i);
+    expect(body.code).toBe(UPLOAD_ERROR_CODES.PAYLOAD_TOO_LARGE);
+  });
+
+  // ── Early body size rejection ───────────────────────────────────────────────
+
+  it("rejects oversized multipart content-length with 413 before reading the body", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const { POST } = await import("../route");
+    const pdfBuf = makePdfBuffer();
+    const file = new File([pdfBuf], "invoice.pdf", { type: "application/pdf" });
+    const base = await makeMultipartRequest(file, MOCK_WALLET);
+    const formDataSpy = vi.fn(() => {
+      throw new Error("formData must not be called for oversize bodies");
+    });
+    (base as unknown as { formData: unknown }).formData = formDataSpy;
+    const { req, getBodyAccessCount } = withContentLengthControl(base, {
+      contentLength: String(MAX_MULTIPART_BODY_BYTES + 1),
+    });
+
+    const res = await POST(req);
+    expect(res.status).toBe(413);
+    const body = await res.json();
+    expect(body.code).toBe(UPLOAD_ERROR_CODES.PAYLOAD_TOO_LARGE);
+    expect(body.requestId).toBeTruthy();
+    expect(formDataSpy).not.toHaveBeenCalled();
+    expect(getBodyAccessCount()).toBe(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("rejects oversized multipart body with 413 when content-length is missing", async () => {
+    stubPinataSuccess();
+    const { POST } = await import("../route");
+    const largeBuf = makePdfBuffer(11 * 1024 * 1024);
+    const file = new File([largeBuf], "huge.pdf", { type: "application/pdf" });
+    const base = await makeMultipartRequest(file, MOCK_WALLET);
+    const { req } = withContentLengthControl(base, { contentLength: null });
+
+    const res = await POST(req);
+    expect(res.status).toBe(413);
+    const body = await res.json();
+    expect(body.code).toBe(UPLOAD_ERROR_CODES.PAYLOAD_TOO_LARGE);
+  });
+
+  it("accepts a valid upload when content-length is missing", async () => {
+    stubPinataSuccess(MOCK_CID);
+    const { POST } = await import("../route");
+    const pdfBuf = makePdfBuffer();
+    const file = new File([pdfBuf], "invoice.pdf", { type: "application/pdf" });
+    const base = await makeMultipartRequest(file, MOCK_WALLET);
+    const { req } = withContentLengthControl(base, { contentLength: null });
+
+    const res = await POST(req);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.cid).toBe(MOCK_CID);
+  });
+
+  it("accepts a valid PDF at exactly the 10 MB limit", async () => {
+    stubPinataSuccess(MOCK_CID);
+    const { POST } = await import("../route");
+    const boundaryBuf = makePdfBuffer(MAX_INVOICE_PDF_BYTES);
+    const file = new File([boundaryBuf], "boundary.pdf", { type: "application/pdf" });
+    const res = await POST(await makeMultipartRequest(file, MOCK_WALLET));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.cid).toBe(MOCK_CID);
+  });
+
+  it("rejects oversized JSON content-length with 413 before parsing", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const { POST } = await import("../route");
+    const base = makeJsonRequest({
+      walletAddress: MOCK_WALLET,
+      metadata: { invoiceNumber: "INV-BIG" },
+    });
+    const jsonSpy = vi.fn(() => {
+      throw new Error("json must not be called for oversize bodies");
+    });
+    (base as unknown as { json: unknown }).json = jsonSpy;
+    const { req, getBodyAccessCount } = withContentLengthControl(base, {
+      contentLength: String(MAX_JSON_BODY_BYTES + 1),
+    });
+
+    const res = await POST(req);
+    expect(res.status).toBe(413);
+    const body = await res.json();
+    expect(body.code).toBe(UPLOAD_ERROR_CODES.PAYLOAD_TOO_LARGE);
+    expect(jsonSpy).not.toHaveBeenCalled();
+    expect(getBodyAccessCount()).toBe(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("rejects oversized JSON body with 413 when content-length is missing", async () => {
+    stubPinataSuccess();
+    const { POST } = await import("../route");
+    const base = makeJsonRequest({
+      walletAddress: MOCK_WALLET,
+      metadata: { blob: "x".repeat(MAX_JSON_BODY_BYTES + 1024) },
+    });
+    const { req } = withContentLengthControl(base, { contentLength: null });
+
+    const res = await POST(req);
+    expect(res.status).toBe(413);
+    const body = await res.json();
+    expect(body.code).toBe(UPLOAD_ERROR_CODES.PAYLOAD_TOO_LARGE);
+  });
+
+  it("returns 400 with typed code for malformed JSON", async () => {
+    const { POST } = await import("../route");
+    const csrfToken = crypto.randomUUID();
+    const req = new NextRequest("http://localhost/api/upload", {
+      method: "POST",
+      headers: new Headers({
+        "content-type": "application/json",
+        cookie: `${CSRF_COOKIE}=${csrfToken}`,
+        [CSRF_HEADER]: csrfToken,
+        authorization: `Bearer ${MOCK_TOKEN}`,
+      }),
+      body: "{not-json",
+    });
+    const res = await POST(req);
     expect(res.status).toBe(400);
     const body = await res.json();
-    expect(body.error).toMatch(/too large/i);
+    expect(body.code).toBe(UPLOAD_ERROR_CODES.INVALID_JSON);
+  });
+
+  it("returns 400 with typed code for malformed multipart bodies", async () => {
+    const { POST } = await import("../route");
+    const csrfToken = crypto.randomUUID();
+    const req = new NextRequest("http://localhost/api/upload", {
+      method: "POST",
+      headers: new Headers({
+        "content-type": "multipart/form-data; boundary=----broken",
+        cookie: `${CSRF_COOKIE}=${csrfToken}`,
+        [CSRF_HEADER]: csrfToken,
+        authorization: `Bearer ${MOCK_TOKEN}`,
+      }),
+      body: "not a valid multipart body",
+    });
+    const res = await POST(req);
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.code).toBe(UPLOAD_ERROR_CODES.INVALID_MULTIPART);
   });
 
   it("returns 400 when file has invalid magic bytes (not a PDF)", async () => {
@@ -260,7 +492,7 @@ describe("POST /api/upload", () => {
     const { POST } = await import("../route");
     const fakeBuf = Buffer.from("NOTPDF content here");
     const file = new File([fakeBuf], "fake.pdf", { type: "application/pdf" });
-    const res = await POST(makeMultipartRequest(file, MOCK_WALLET));
+    const res = await POST(await makeMultipartRequest(file, MOCK_WALLET));
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.error).toMatch(/invalid pdf/i);
@@ -271,7 +503,7 @@ describe("POST /api/upload", () => {
     const { POST } = await import("../route");
     const pdfBuf = makePdfBuffer();
     const file = new File([pdfBuf], "invoice.pdf", { type: "application/pdf" });
-    const res = await POST(makeMultipartRequest(file, MOCK_WALLET));
+    const res = await POST(await makeMultipartRequest(file, MOCK_WALLET));
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.cid).toBe(MOCK_CID);
@@ -282,7 +514,7 @@ describe("POST /api/upload", () => {
     const { POST } = await import("../route");
     const pdfBuf = makePdfBuffer();
     const file = new File([pdfBuf], "invoice.pdf", { type: "application/pdf" });
-    const res = await POST(makeMultipartRequest(file, MOCK_WALLET));
+    const res = await POST(await makeMultipartRequest(file, MOCK_WALLET));
     expect(res.status).toBe(502);
     const body = await res.json();
     expect(body.error).toMatch(/pinata/i);
@@ -331,7 +563,7 @@ describe("POST /api/upload", () => {
     const { POST } = await import("../route");
     const pdfBuf = makePdfBuffer();
     const file = new File([pdfBuf], "malware.pdf", { type: "application/pdf" });
-    const res = await POST(makeMultipartRequest(file, MOCK_WALLET));
+    const res = await POST(await makeMultipartRequest(file, MOCK_WALLET));
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.error).toMatch(/virus scan/i);
@@ -347,7 +579,7 @@ describe("POST /api/upload", () => {
     const { POST } = await import("../route");
     const pdfBuf = makePdfBuffer();
     const file = new File([pdfBuf], "invoice.pdf", { type: "application/pdf" });
-    const res = await POST(makeMultipartRequest(file, MOCK_WALLET));
+    const res = await POST(await makeMultipartRequest(file, MOCK_WALLET));
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.cid).toBe(MOCK_CID);
@@ -433,13 +665,18 @@ describe("POST /api/upload", () => {
     const pdfBuf = makePdfBuffer();
     for (let i = 0; i < 10; i++) {
       const file = new File([pdfBuf], `invoice-${i}.pdf`, { type: "application/pdf" });
-      const res = await POST(makeMultipartRequest(file, MOCK_WALLET));
+      // Use a fresh IP per request so only the wallet limit applies.
+      const res = await POST(
+        await makeMultipartRequest(file, MOCK_WALLET, MOCK_TOKEN, `10.1.0.${i + 1}`),
+      );
       expect(res.status).toBe(200);
     }
 
     // 11th request must be rate-limited
     const file11 = new File([pdfBuf], "invoice-11.pdf", { type: "application/pdf" });
-    const limited = await POST(makeMultipartRequest(file11, MOCK_WALLET));
+    const limited = await POST(
+      await makeMultipartRequest(file11, MOCK_WALLET, MOCK_TOKEN, "10.1.0.11"),
+    );
     expect(limited.status).toBe(429);
     const body = await limited.json();
     expect(body.error).toMatch(/rate limit/i);
@@ -499,6 +736,72 @@ describe("POST /api/upload", () => {
     const limited = await POST(req11);
     expect(limited.status).toBe(429);
     expect(limited.headers.get("retry-after")).toBeTruthy();
+  });
+});
+
+// ─── Upload body limit helpers ────────────────────────────────────────────────
+
+describe("Upload body limit helpers", () => {
+  function streamRequest(
+    chunks: Uint8Array[],
+    contentLength?: string,
+  ): Request {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const headers = new Headers();
+    if (contentLength !== undefined) {
+      headers.set("content-length", contentLength);
+    }
+    return { headers, body: stream } as unknown as Request;
+  }
+
+  it("parses valid content-length and ignores missing or malformed values", () => {
+    expect(parseContentLength({ headers: new Headers() })).toBeNull();
+    expect(
+      parseContentLength({ headers: new Headers({ "content-length": "abc" }) }),
+    ).toBeNull();
+    expect(
+      parseContentLength({ headers: new Headers({ "content-length": "-5" }) }),
+    ).toBeNull();
+    expect(
+      parseContentLength({ headers: new Headers({ "content-length": " 42 " }) }),
+    ).toBe(42);
+  });
+
+  it("rejects content-length above the cap and allows exactly the cap", () => {
+    const over = { headers: new Headers({ "content-length": "101" }) };
+    expect(() => assertContentLengthWithinLimit(over, 100)).toThrow(
+      UploadPayloadTooLargeError,
+    );
+    const atCap = { headers: new Headers({ "content-length": "100" }) };
+    expect(() => assertContentLengthWithinLimit(atCap, 100)).not.toThrow();
+  });
+
+  it("enforces the cap while streaming when content-length is absent", async () => {
+    const req = streamRequest([
+      new Uint8Array(60),
+      new Uint8Array(60),
+    ]);
+    await expect(readBoundedBody(req, 100)).rejects.toMatchObject({
+      code: UPLOAD_ERROR_CODES.PAYLOAD_TOO_LARGE,
+      status: 413,
+    });
+  });
+
+  it("reads a stream under the cap when content-length is absent", async () => {
+    const req = streamRequest([new Uint8Array(40), new Uint8Array(60)]);
+    const out = await readBoundedBody(req, 100);
+    expect(out.byteLength).toBe(100);
+  });
+
+  it("handles a request with no body", async () => {
+    const req = { headers: new Headers(), body: null } as unknown as Request;
+    const out = await readBoundedBody(req, 100);
+    expect(out.byteLength).toBe(0);
   });
 });
 
